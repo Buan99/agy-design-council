@@ -16,7 +16,14 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from core.adapters import ReadOnlyRequest
-from core.runtime import install_signal_handlers, now_iso, resolve_budget, run_readonly
+from core.runtime import (
+    SHUTDOWN_EVENT,
+    get_shutdown_signal,
+    install_signal_handlers,
+    now_iso,
+    resolve_budget,
+    run_readonly,
+)
 from core.store import (
     assert_branch_not_busy,
     build_status_snapshot,
@@ -132,6 +139,10 @@ def cmd_run(args: argparse.Namespace) -> None:
     except (KeyboardInterrupt, SystemExit):
         mark_round_interrupted(run_dir, OWNER_SKILL, "t1")
         raise
+
+    if SHUTDOWN_EVENT.is_set():
+        mark_round_interrupted(run_dir, OWNER_SKILL, "t1")
+        raise SystemExit(128 + (get_shutdown_signal() or 15))
 
     with state_lock(run_dir):
         state = load_state(run_dir, expected_owner=OWNER_SKILL)
@@ -259,6 +270,10 @@ def cmd_resume(args: argparse.Namespace) -> None:
     except (KeyboardInterrupt, SystemExit):
         mark_round_interrupted(run_dir, OWNER_SKILL, round_tag)
         raise
+
+    if SHUTDOWN_EVENT.is_set():
+        mark_round_interrupted(run_dir, OWNER_SKILL, round_tag)
+        raise SystemExit(128 + (get_shutdown_signal() or 15))
 
     with state_lock(run_dir):
         state = load_state(run_dir, expected_owner=OWNER_SKILL)

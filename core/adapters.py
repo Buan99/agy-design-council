@@ -53,6 +53,7 @@ class ClaudeReducer:
     model_used: str = ""
     usage: dict[str, Any] = field(default_factory=dict)
     tool_calls: int = 0
+    seen_tool_ids: set[str] = field(default_factory=set)
     saw_turn_activity: bool = False
     last_event_type: str = ""
     last_progress_mono: float = field(default_factory=time.monotonic)
@@ -76,6 +77,11 @@ class ClaudeReducer:
             if isinstance(msg, dict) and isinstance(msg.get("content"), list):
                 for block in msg["content"]:
                     if isinstance(block, dict) and block.get("type") == "tool_use":
+                        tool_id = block.get("id")
+                        if isinstance(tool_id, str) and tool_id:
+                            if tool_id in self.seen_tool_ids:
+                                continue
+                            self.seen_tool_ids.add(tool_id)
                         self.tool_calls += 1
         elif ev_type in ("user", "stream_event"):
             self.saw_turn_activity = True
@@ -114,6 +120,7 @@ class CodexReducer:
     last_agent_message: str = ""
     usage: dict[str, Any] = field(default_factory=dict)
     tool_calls: int = 0
+    seen_tool_ids: set[str] = field(default_factory=set)
     saw_turn_activity: bool = False
     last_event_type: str = ""
     last_progress_mono: float = field(default_factory=time.monotonic)
@@ -205,7 +212,9 @@ def build_claude_argv(req: ReadOnlyRequest, policy: ReadOnlyPolicy = READ_ONLY) 
     if req.effort:
         cmd.extend(["--effort", req.effort])
     if req.fallback:
-        cmd.extend(["--fallback-model", req.fallback])
+        filtered = [m.strip() for m in req.fallback.split(",") if m.strip() and m.strip() != (req.model or "").strip()]
+        if filtered:
+            cmd.extend(["--fallback-model", ",".join(filtered)])
     assert_readonly_argv("claude", cmd, policy)
     return cmd
 
@@ -235,13 +244,13 @@ def build_codex_argv(
         if req.model:
             cmd.extend(["-m", req.model])
         if req.effort:
-            cmd.extend(["-c", f"model_reasoning_effort={req.effort}"])
+            cmd.extend(["-c", f'model_reasoning_effort="{req.effort}"'])
         cmd.extend([req.resume_id, "-"])
     else:
         if req.model:
             cmd.extend(["-m", req.model])
         if req.effort:
-            cmd.extend(["-c", f"model_reasoning_effort={req.effort}"])
+            cmd.extend(["-c", f'model_reasoning_effort="{req.effort}"'])
         cmd.extend(["--json", "-o", str(partial_md), "-"])
 
     assert_readonly_argv("gpt", cmd, policy)

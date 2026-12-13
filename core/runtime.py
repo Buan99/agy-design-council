@@ -42,6 +42,11 @@ WRAPUP_PROMPT = (
 _ACTIVE_PROCS_LOCK = threading.Lock()
 _ACTIVE_PROCS: set[subprocess.Popen[bytes]] = set()
 SHUTDOWN_EVENT = threading.Event()
+_SHUTDOWN_SIGNAL: int = 0
+
+
+def get_shutdown_signal() -> int:
+    return _SHUTDOWN_SIGNAL
 
 
 def now_iso() -> str:
@@ -108,13 +113,19 @@ def terminate_proc_group(proc: subprocess.Popen[bytes]) -> bool:
 
 
 def install_signal_handlers() -> None:
+    """Signal-safe handler: never acquire locks or block in proc.wait() inside signal context.
+
+    First SIGTERM/SIGINT sets SHUTDOWN_EVENT so monitoring loops wake immediately and clean up
+    child process groups in normal thread context. A second signal forces immediate SystemExit.
+    """
+
     def _handle(signum: int, _frame: Any) -> None:
+        global _SHUTDOWN_SIGNAL
+        already_stopping = SHUTDOWN_EVENT.is_set()
+        _SHUTDOWN_SIGNAL = signum
         SHUTDOWN_EVENT.set()
-        with _ACTIVE_PROCS_LOCK:
-            procs = list(_ACTIVE_PROCS)
-        for p in procs:
-            terminate_proc_group(p)
-        raise SystemExit(128 + signum)
+        if already_stopping:
+            raise SystemExit(128 + signum)
 
     signal.signal(signal.SIGTERM, _handle)
     signal.signal(signal.SIGINT, _handle)

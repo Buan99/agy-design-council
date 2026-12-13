@@ -19,7 +19,9 @@ if str(PLUGIN_ROOT) not in sys.path:
 
 from core.adapters import ReadOnlyRequest
 from core.runtime import (
+    SHUTDOWN_EVENT,
     execute_seats_as_completed,
+    get_shutdown_signal,
     install_signal_handlers,
     now_iso,
     resolve_budget,
@@ -179,7 +181,14 @@ def cmd_run(args: argparse.Namespace) -> None:
         assert_round_not_running(state, "r1")
         cwd = Path(state["cwd"])
 
-        if not state["hashes"].get("brief_r1_sha256"):
+        existing_brief_sha = state["hashes"].get("brief_r1_sha256")
+        brief_tampered = bool(existing_brief_sha and existing_brief_sha != brief_sha)
+        if brief_tampered and not args.allow_brief_change:
+            raise SystemExit(
+                "ERROR: brief.md changed since the previous Round 1 run in this directory. "
+                "Initialize a new run-dir or pass --allow-brief-change to proceed explicitly."
+            )
+        if not existing_brief_sha:
             state["hashes"]["brief_r1_sha256"] = brief_sha
         if not state["hashes"].get("lead_r1_sha256"):
             state["hashes"]["lead_r1_sha256"] = lead_sha
@@ -208,6 +217,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                 "pid": os.getpid(),
                 "started_at": now_iso(),
                 "targets": targets,
+                "brief_r1_tampered": brief_tampered,
                 "results": existing_results,
             }
         )
@@ -259,6 +269,10 @@ def cmd_run(args: argparse.Namespace) -> None:
         mark_round_interrupted(run_dir, OWNER_SKILL, "r1")
         raise
 
+    if SHUTDOWN_EVENT.is_set():
+        mark_round_interrupted(run_dir, OWNER_SKILL, "r1")
+        raise SystemExit(128 + (get_shutdown_signal() or 15))
+
     with state_lock(run_dir):
         state = load_state(run_dir, expected_owner=OWNER_SKILL)
         state["rounds"]["r1"]["status"] = "completed"
@@ -267,7 +281,19 @@ def cmd_run(args: argparse.Namespace) -> None:
         merged_results = state["rounds"]["r1"]["results"]
         sessions = state["sessions"]
 
-    print(json.dumps({"run_dir": str(run_dir), "round": "r1", "sessions": sessions, "results": merged_results}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                "run_dir": str(run_dir),
+                "round": "r1",
+                "brief_r1_tampered": brief_tampered,
+                "sessions": sessions,
+                "results": merged_results,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
 
 
 def truncate_with_notice(text: str, limit: int = MAX_OPPONENT_CHARS) -> tuple[str, bool]:
@@ -438,6 +464,10 @@ def cmd_debate(args: argparse.Namespace) -> None:
         mark_round_interrupted(run_dir, OWNER_SKILL, "r2")
         raise
 
+    if SHUTDOWN_EVENT.is_set():
+        mark_round_interrupted(run_dir, OWNER_SKILL, "r2")
+        raise SystemExit(128 + (get_shutdown_signal() or 15))
+
     with state_lock(run_dir):
         state = load_state(run_dir, expected_owner=OWNER_SKILL)
         state["rounds"]["r2"]["status"] = "completed"
@@ -492,12 +522,18 @@ def cmd_followup(args: argparse.Namespace) -> None:
             validate_new_branch_name(state, targets, target_branch)
             parent_branch = branch
 
-        # B3 fix: strict branch resolution; never silently fall back to main for missing named branch
+        # B3 fix + verified_ok check: strict branch resolution; block unverified failed baselines unless opt-in
         seat_ids: dict[str, str] = {}
         for seat in targets:
             sid = resolve_branch_session_id(state, seat, branch, strict=True)
             if not sid:
                 raise SystemExit(f"ERROR: No session ID available for seat {seat!r} on branch {branch!r}.")
+            branch_meta = (state["sessions"].get(seat, {}).get("branches") or {}).get(branch) or {}
+            if not args.allow_unverified and branch_meta and not branch_meta.get("verified_ok", True):
+                raise SystemExit(
+                    f"ERROR: Source branch {branch!r} for seat {seat!r} has no verified successful turn. "
+                    "Retry the failed round first or pass --allow-unverified explicitly."
+                )
             seat_ids[seat] = sid
 
         (run_dir / f"prompt_{round_tag}.txt").write_text(prompt_text, encoding="utf-8")
@@ -582,6 +618,10 @@ def cmd_followup(args: argparse.Namespace) -> None:
         mark_round_interrupted(run_dir, OWNER_SKILL, round_tag)
         raise
 
+    if SHUTDOWN_EVENT.is_set():
+        mark_round_interrupted(run_dir, OWNER_SKILL, round_tag)
+        raise SystemExit(128 + (get_shutdown_signal() or 15))
+
     with state_lock(run_dir):
         state = load_state(run_dir, expected_owner=OWNER_SKILL)
         state["rounds"][round_tag]["status"] = "completed"
@@ -635,6 +675,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--hard-timeout", type=int, default=None)
     p_run.add_argument("--max-tool-calls", type=int, default=40)
     p_run.add_argument("--wrapup", action="store_true", help="Opt-in graceful wrap-up resume on Hard Cap")
+    p_run.add_argument("--allow-brief-change", action="store_true", help="Allow rerunning R1 after brief.md changed")
     p_run.set_defaults(func=cmd_run)
 
     p_debate = sub.add_parser("debate", help="Run Round 2 three-way anonymous cross-examination")
@@ -671,6 +712,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fu.add_argument("--hard-timeout", type=int, default=None)
     p_fu.add_argument("--max-tool-calls", type=int, default=None)
     p_fu.add_argument("--wrapup", action="store_true")
+    p_fu.add_argument("--allow-unverified", action="store_true", help="Allow resuming a branch with no verified ok turn")
     p_fu.set_defaults(func=cmd_followup)
 
     p_st = sub.add_parser("status", help="Show state.json and live/historical progress snapshots")

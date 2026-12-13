@@ -21,6 +21,7 @@ WORKER_SCRIPT = PLUGIN_ROOT / "scripts" / "worker.py"
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
+from core.adapters import ClaudeReducer, ReadOnlyRequest, build_claude_argv, build_codex_argv  # noqa: E402
 from core.policy import READ_ONLY, assert_readonly_argv  # noqa: E402
 
 
@@ -91,7 +92,70 @@ class DesignCouncilRegressionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             assert_readonly_argv("gpt", ["codex", "exec", "--sandbox", "workspace-write", "-c", "mcp_servers={}", "-c", 'approval_policy="never"'])
         with self.assertRaises(ValueError):
+            assert_readonly_argv(
+                "claude",
+                ["claude", "-p", "--tools", "Read,WebFetch", "--strict-mcp-config", "--setting-sources", "user"],
+            )
+        with self.assertRaises(ValueError):
+            assert_readonly_argv(
+                "claude",
+                ["claude", "-p", "--tools", "Read", "--permission-mode=plan", "--strict-mcp-config", "--setting-sources", "user"],
+            )
+        with self.assertRaises(ValueError):
+            assert_readonly_argv(
+                "gpt",
+                ["codex", "exec", "--sandbox=workspace-write", "-c", "mcp_servers={}", "-c", 'approval_policy="never"'],
+            )
+        with self.assertRaises(ValueError):
             assert_readonly_argv("gpt", ["codex", "exec", "--sandbox", "read-only", "-c", 'approval_policy="never"'])
+
+        # Fallback equal to model must be filtered out; Codex effort must be TOML-quoted
+        req_c = ReadOnlyRequest(
+            seat="claude",
+            round_tag="r1",
+            prompt_text="hi",
+            cwd=self.repo_dir,
+            run_dir=self.tmp_path,
+            model="sonnet",
+            fallback="sonnet",
+        )
+        argv_c = build_claude_argv(req_c, READ_ONLY)
+        self.assertNotIn("--fallback-model", argv_c)
+
+        req_c2 = ReadOnlyRequest(
+            seat="claude",
+            round_tag="r1",
+            prompt_text="hi",
+            cwd=self.repo_dir,
+            run_dir=self.tmp_path,
+            model="sonnet",
+            fallback="sonnet,opus",
+        )
+        argv_c2 = build_claude_argv(req_c2, READ_ONLY)
+        self.assertEqual(argv_c2[argv_c2.index("--fallback-model") + 1], "opus")
+
+        req_g = ReadOnlyRequest(
+            seat="gpt",
+            round_tag="r1",
+            prompt_text="hi",
+            cwd=self.repo_dir,
+            run_dir=self.tmp_path,
+            model="gpt-6.3-astra",
+            effort="high",
+        )
+        argv_g = build_codex_argv(req_g, self.tmp_path / "p.md", READ_ONLY)
+        self.assertIn('model_reasoning_effort="high"', argv_g)
+
+        # ClaudeReducer deduplicates repeated tool_use snapshots by id
+        red = ClaudeReducer()
+        ev = {
+            "type": "assistant",
+            "session_id": "s1",
+            "message": {"content": [{"type": "tool_use", "id": "tu-1", "name": "Read"}]},
+        }
+        red.feed(ev, 1.0, "t1")
+        red.feed(ev, 2.0, "t2")
+        self.assertEqual(red.tool_calls, 1)
 
     def test_02_b1_only_rerun_preserves_other_seat(self) -> None:
         run_dir = self._init_council()
@@ -349,6 +413,88 @@ class DesignCouncilRegressionTests(unittest.TestCase):
         )
         self.assertNotEqual(cross2.returncode, 0)
         self.assertIn("Cross-skill resume forbidden", cross2.stderr)
+
+    def test_10_brief_change_guard_unverified_followup_and_worker_sigterm(self) -> None:
+        # 1. Changing brief.md between --only claude and --only gpt must be rejected unless --allow-brief-change
+        run_dir = self._init_council()
+        self._run_py(COUNCIL_SCRIPT, ["run", "--run-dir", str(run_dir), "--only", "claude"])
+        (run_dir / "brief.md").write_text("# Brief\nChanged question!\n", encoding="utf-8")
+
+        blocked = self._run_py(
+            COUNCIL_SCRIPT,
+            ["run", "--run-dir", str(run_dir), "--only", "gpt"],
+            check=False,
+        )
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("brief.md changed", blocked.stderr)
+
+        allowed = json.loads(
+            self._run_py(
+                COUNCIL_SCRIPT,
+                ["run", "--run-dir", str(run_dir), "--only", "gpt", "--allow-brief-change"],
+            ).stdout
+        )
+        self.assertTrue(allowed["brief_r1_tampered"])
+
+        # 2. council followup must reject unverified failed branch unless --allow-unverified
+        run_dir2 = self._init_council()
+        self._run_py(
+            COUNCIL_SCRIPT,
+            ["run", "--run-dir", str(run_dir2), "--only", "gpt"],
+            extra_env={"FAKE_CODEX_MODE": "fail_with_tid"},
+        )
+        fu_blocked = self._run_py(
+            COUNCIL_SCRIPT,
+            ["followup", "--run-dir", str(run_dir2), "--target", "gpt", "--prompt", "hi"],
+            check=False,
+        )
+        self.assertNotEqual(fu_blocked.returncode, 0)
+        self.assertIn("no verified successful turn", fu_blocked.stderr)
+
+        fu_ok = json.loads(
+            self._run_py(
+                COUNCIL_SCRIPT,
+                ["followup", "--run-dir", str(run_dir2), "--target", "gpt", "--allow-unverified", "--prompt", "hi"],
+            ).stdout
+        )
+        self.assertEqual(fu_ok["results"]["gpt"]["status"], "ok")
+
+        # 3. Main-thread worker.py receiving SIGTERM exits cleanly without lock deadlock and marks interrupted
+        wdir = self.tmp_path / "worker-sigterm"
+        pw = subprocess.Popen(
+            [
+                sys.executable,
+                str(WORKER_SCRIPT),
+                "run",
+                "--seat",
+                "claude",
+                "--cwd",
+                str(self.repo_dir),
+                "--run-dir",
+                str(wdir),
+                "--prompt",
+                "hang",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self._env({"FAKE_CLAUDE_MODE": "slow_hang"}),
+        )
+        try:
+            time.sleep(0.5)
+            pw.send_signal(signal.SIGTERM)
+            rc = pw.wait(timeout=10)
+            self.assertEqual(rc, 128 + signal.SIGTERM)
+        finally:
+            if pw.poll() is None:
+                pw.kill()
+                pw.wait(timeout=5)
+            if pw.stdout:
+                pw.stdout.close()
+            if pw.stderr:
+                pw.stderr.close()
+        wstate = json.loads((wdir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(wstate["rounds"]["t1"]["status"], "interrupted")
 
 
 if __name__ == "__main__":

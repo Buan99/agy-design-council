@@ -29,7 +29,12 @@ _FORBIDDEN_ANY = {
     "danger-full-access",
 }
 
-_FORBIDDEN_CLAUDE_TOOLS = {"Edit", "Write", "Bash", "NotebookEdit", "PowerShell"}
+_FORBIDDEN_PREFIXES = (
+    "--dangerously-",
+    "--allow-dangerously-",
+    "--permission-mode=",
+    "--sandbox=",
+)
 
 
 def assert_readonly_argv(seat: str, argv: Sequence[str], policy: ReadOnlyPolicy = READ_ONLY) -> None:
@@ -39,8 +44,10 @@ def assert_readonly_argv(seat: str, argv: Sequence[str], policy: ReadOnlyPolicy 
 
     argv_list = list(argv)
     for tok in argv_list:
-        if tok in _FORBIDDEN_ANY:
+        if tok in _FORBIDDEN_ANY or tok.startswith(_FORBIDDEN_PREFIXES):
             raise ValueError(f"Policy violation ({seat}): forbidden flag/value {tok!r} in argv")
+        if "workspace-write" in tok or "danger-full-access" in tok:
+            raise ValueError(f"Policy violation ({seat}): forbidden sandbox mode in {tok!r}")
 
     if seat == "claude":
         if "--permission-mode" in argv_list:
@@ -52,10 +59,13 @@ def assert_readonly_argv(seat: str, argv: Sequence[str], policy: ReadOnlyPolicy 
         tools_idx = argv_list.index("--tools")
         if tools_idx + 1 >= len(argv_list):
             raise ValueError("Policy violation (claude): --tools missing value")
+        allowed = {t.strip() for t in policy.claude_tools.split(",") if t.strip()}
         declared = {t.strip() for t in argv_list[tools_idx + 1].split(",") if t.strip()}
-        bad = declared & _FORBIDDEN_CLAUDE_TOOLS
-        if bad:
-            raise ValueError(f"Policy violation (claude): write/exec tools forbidden: {sorted(bad)}")
+        disallowed = declared - allowed
+        if disallowed:
+            raise ValueError(
+                f"Policy violation (claude): tools outside read-only whitelist {sorted(allowed)}: {sorted(disallowed)}"
+            )
         if "--setting-sources" not in argv_list:
             raise ValueError("Policy violation (claude): missing --setting-sources user")
         ss_idx = argv_list.index("--setting-sources")
