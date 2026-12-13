@@ -3,6 +3,9 @@
   "displayName": "Design Council & CLI Worker",
   "version": "2.4.0",
   "description": "Read-only multi-model architecture review council (Claude Code + Codex CLI) and single-seat read-only CLI worker built on a shared zero-dependency runtime.",
+  "author": "Buan99",
+  "homepage": "https://github.com/Buan99/agy-design-council",
+  "repository": "https://github.com/Buan99/agy-design-council",
   "suggestedPrompts": [
     "启动评审团，让 Claude 和 GPT 并行盲审当前模块的架构重构方案",
     "用 cli-worker 让 Claude 单独只读排查当前仓库的并发锁隐患",
