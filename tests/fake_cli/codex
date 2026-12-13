@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Fake Codex CLI for deterministic zero-dependency regression tests."""
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+mode = os.environ.get("FAKE_CODEX_MODE", "ok")
+_stdin = sys.stdin.read()
+argv = sys.argv[1:]
+is_fork = "fork" in argv
+is_resume = "resume" in argv
+
+out_file = None
+if "-o" in argv:
+    idx = argv.index("-o")
+    if idx + 1 < len(argv):
+        out_file = Path(argv[idx + 1])
+
+
+def write_out(text: str) -> None:
+    if out_file:
+        out_file.write_text(text + "\n", encoding="utf-8")
+
+
+if mode == "ok":
+    tid = "codex-tid-fork-1" if is_fork else "codex-tid-1"
+    write_out(f"Codex review ok (resume={is_resume}, fork={is_fork})")
+    events = [
+        {"type": "thread.started", "thread_id": tid},
+        {"type": "turn.started"},
+        {"type": "item.started", "item": {"type": "todo_list"}},
+        {"type": "item.started", "item": {"type": "command_execution"}},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": f"Codex review ok (resume={is_resume}, fork={is_fork})"}},
+        {"type": "turn.completed", "usage": {"input_tokens": 50, "output_tokens": 20}},
+    ]
+    for ev in events:
+        sys.stdout.write(json.dumps(ev) + "\n")
+        sys.stdout.flush()
+    sys.exit(0)
+
+if mode == "reconnect_then_ok":
+    tid = "codex-tid-reconn"
+    write_out("Codex survived reconnect")
+    events = [
+        {"type": "thread.started", "thread_id": tid},
+        {"type": "turn.started"},
+        {"type": "error", "message": "Reconnecting... 1/5"},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Codex survived reconnect"}},
+        {"type": "turn.completed", "usage": {"input_tokens": 60, "output_tokens": 25}},
+    ]
+    # Also test no trailing newline on final line + partial line split
+    for ev in events[:-1]:
+        sys.stdout.write(json.dumps(ev) + "\n")
+        sys.stdout.flush()
+    last = json.dumps(events[-1])
+    sys.stdout.write(last[:12])
+    sys.stdout.flush()
+    time.sleep(0.15)
+    sys.stdout.write(last[12:])  # intentionally omit trailing \n
+    sys.stdout.flush()
+    sys.exit(0)
+
+if mode == "missing_terminal":
+    # Writes -o file and exits 0, but NEVER emits turn.completed -> must FAIL
+    write_out("Truncated unverified output")
+    sys.stdout.write(json.dumps({"type": "thread.started", "thread_id": "codex-tid-noterm"}) + "\n")
+    sys.stdout.write(json.dumps({"type": "turn.started"}) + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
+
+if mode == "fail_with_tid":
+    write_out("Partial error output")
+    sys.stdout.write(json.dumps({"type": "thread.started", "thread_id": "codex-tid-failed"}) + "\n")
+    sys.stdout.write(json.dumps({"type": "turn.started"}) + "\n")
+    sys.stdout.write(json.dumps({"type": "turn.failed", "message": "rate limit exceeded"}) + "\n")
+    sys.stdout.flush()
+    sys.exit(1)
+
+if mode == "slow_hang":
+    sys.stdout.write(json.dumps({"type": "thread.started", "thread_id": "codex-tid-slow"}) + "\n")
+    sys.stdout.write(json.dumps({"type": "turn.started"}) + "\n")
+    sys.stdout.flush()
+    time.sleep(30)
+    sys.exit(0)
+
+sys.stderr.write(f"Unknown FAKE_CODEX_MODE: {mode}\n")
+sys.exit(2)

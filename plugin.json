@@ -1,0 +1,11 @@
+{
+  "name": "design-council",
+  "displayName": "Design Council & CLI Worker",
+  "version": "2.4.0",
+  "description": "Read-only multi-model architecture review council (Claude Code + Codex CLI) and single-seat read-only CLI worker built on a shared zero-dependency runtime.",
+  "suggestedPrompts": [
+    "启动评审团，让 Claude 和 GPT 并行盲审当前模块的架构重构方案",
+    "用 cli-worker 让 Claude 单独只读排查当前仓库的并发锁隐患",
+    "继续追问刚才评审团里的两个模型，分叉评估改用 SQLite 的方案"
+  ]
+}
